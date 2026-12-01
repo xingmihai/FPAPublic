@@ -1,0 +1,622 @@
+package fun.fpa;
+
+import android.app.ProgressDialog;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.res.ColorStateList;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.provider.Settings;
+import android.util.AttributeSet;
+import android.text.TextUtils;
+import android.util.Log;
+import android.view.LayoutInflater;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.RelativeLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
+
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+
+import org.lsposed.hiddenapibypass.HiddenApiBypass;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.List;
+
+import fun.fpa.log.LogViewerActivity;
+import fun.fpa.helper.AppHelper;
+import fun.fpa.helper.ShizukuHelper;
+import fun.fpa.patcher.AppSelectDialog;
+import fun.fpa.patcher.PatchConfig;
+import fun.fpa.patcher.Patcher_PrePatch;
+import fun.fpa.provider.IAppInfoProvider;
+import fun.fpa.scope.ModuleScopeProvider;
+import fun.fpa.repo.RepoAct;
+import fun.fpa.scope.ModuleScopeDialog;
+import fun.fpa.scope.DaemonServiceController;
+import fun.fpa.utils.DataUtils;
+import fun.fpa.utils.FileUtils;
+import fun.fpa.utils.SigningUtils;
+import fun.fpa.utils.SystemFileSelector;
+import fun.fpa.utils.UserUtils;
+import fun.fpa.utils.async.Async;
+import fun.fpa.user.UserManagementActivity;
+import fun.fpa.databinding.ActivityMainBinding;
+import fun.fpa.databinding.ApplistItemBinding;
+import rikka.shizuku.Shizuku;
+
+/**
+ * 应用主页面，负责展示已处理应用、Shizuku 状态以及常用入口操作。
+ */
+public class MainActivity extends AppCompatActivity {
+    private ActivityMainBinding binding;
+    LinearLayout app_list;
+    TextView tv_shizuku_status;
+
+    private final ServiceConnection shizukuServiceConnection = new ServiceConnection() {
+        /**
+         * 在用户服务连接成功后缓存远端服务，并刷新页面上的连接状态。
+         */
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {
+            if (service != null && service.pingBinder()) {
+                FPAApp.service = IRemoteService.Stub.asInterface(service);
+                DaemonServiceController.cacheRemoteService(FPAApp.service);
+                try {
+                    FPAApp.service.refreshXposedServices();
+                    runOnUiThread(() -> {
+                        updateShizukuStatus(true);
+                        updateUserManageButtonVisibility();
+                    });
+                } catch (Exception e) {
+                    Log.e("FPA_SCOPE", "Shizuku service err: ", e);
+                }
+            }
+        }
+
+        /**
+         * 在用户服务断开后清理缓存，并尝试重新建立后台连接。
+         */
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            FPAApp.service = null;
+            DaemonServiceController.cacheRemoteService(null);
+            DaemonServiceController.connectDaemonInBackground();
+            runOnUiThread(() -> {
+                updateShizukuStatus(false);
+                updateUserManageButtonVisibility();
+            });
+        }
+    };
+    static Runnable onAppListChanged = null;
+    /**
+     * 通知主页面重新加载已处理应用列表。
+     */
+    public static void callOnAppListChanged(){
+        if(onAppListChanged != null){
+            new Handler(Looper.getMainLooper()).post(onAppListChanged);
+        }
+    }
+    /**
+     * 初始化主页面布局、入口按钮以及 Shizuku 相关状态。
+     */
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        HiddenApiBypass.addHiddenApiExemptions("");
+        binding = ActivityMainBinding.inflate(getLayoutInflater());
+        setContentView(binding.getRoot());
+        tv_shizuku_status = binding.tvShizukuStatus;
+        app_list = binding.appListContainer;
+        updateShizukuStatus(false);
+        tv_shizuku_status.setOnClickListener(v -> onShizukuStatusBadgeClick());
+
+        ensureAllFilesAccessPermission();
+
+        binding.headPanel.setOnClickListener(v -> callOnAppListChanged());
+
+
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
+                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
+                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        );
+
+        binding.btnAdd.setOnClickListener(v -> {
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle(R.string.main_choose_app_title)
+                    .setItems(R.array.main_add_app_actions, (dialog, which) -> {
+                        if (which == 0) {
+                            AppSelectDialog.createAppSelectDialog(this);
+                        }else if (which == 1) {
+                            SystemFileSelector.selectFiles(getString(R.string.main_select_apk_file_title), "*/*", file -> {
+                                try {
+                                    String cachePath = getCacheDir().getAbsolutePath() + "/cached_.apk";
+                                    FileUtils.delete(new File(cachePath));
+                                    try (InputStream ins = getContentResolver().openInputStream(file.getUri());
+                                         OutputStream out = new FileOutputStream(cachePath)) {
+                                        if (ins == null) {
+                                            return;
+                                        }
+                                    DataUtils.copyStream(ins, out);
+                                    }
+
+                                    Patcher_PrePatch.doProcess(this, cachePath, null, false);
+                                }catch (Exception e){
+                                    Log.e("SystemFileSelector",Log.getStackTraceString(e));
+                                }
+
+                            });
+                        }
+                    }).show();
+
+        });
+
+        binding.btnAddSign.setOnClickListener(v -> {
+            SignatureEditDialog.createDialog(this);
+        });
+
+        binding.btnUserManage.setOnClickListener(v -> {
+            startActivity(new Intent(this, UserManagementActivity.class));
+        });
+        updateUserManageButtonVisibility();
+
+        TextView tv_link_telegram = binding.linkTg;
+
+        tv_link_telegram.setOnClickListener(v -> {
+            try {
+                Uri u = Uri.parse("tg://resolve?domain=QToolCI");
+                Intent in = new Intent(Intent.ACTION_VIEW, u);
+                startActivity(in);
+            }catch (Exception e){
+                Uri u = Uri.parse("https://t.me/QToolCI");
+                Intent in = new Intent(Intent.ACTION_VIEW, u);
+                startActivity(in);
+            }
+        });
+        onAppListChanged = this::reloadPatchedAppList;
+        reloadPatchedAppList();
+        if (Environment.isExternalStorageManager()) {
+            syncPatchedAppScopes();
+        }
+
+        if (!ShizukuHelper.hasPermission() && ShizukuHelper.isEnabled()){
+            ShizukuHelper.requestPermission(result -> {
+                if (result){
+                    createBindShizukuService();
+                }
+            });
+        }else if (ShizukuHelper.isEnabled() && ShizukuHelper.hasPermission()){
+            createBindShizukuService();
+        }
+
+        RelativeLayout root = binding.main;
+        WatermarkView mark = new WatermarkView(this);
+        root.addView(mark,1,  new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        binding.btnRepo.setOnClickListener(v -> {
+            startActivity(new Intent(this, RepoAct.class));
+        });
+
+        showDebugBuildNotice();
+    }
+
+    /**
+     * 当当前 APK 由内置调试签名签发时，提示这是调试版本。
+     */
+    private void showDebugBuildNotice() {
+        if (!BuildConfig.FPA_DEBUG_SIGNING) {
+            return;
+        }
+        String expected = BuildConfig.FPA_DEBUG_CERT_SHA256;
+        if (TextUtils.isEmpty(expected)) {
+            return;
+        }
+        String actual = SigningUtils.getSelfCertSha256(this);
+        if (!expected.equalsIgnoreCase(actual)) {
+            return;
+        }
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("调试版本")
+                .setMessage("当前 FPA 使用内置调试签名，仅供测试使用，请勿用于正式发布。")
+                .setPositiveButton("我知道了", null)
+                .show();
+    }
+
+    /**
+     * 页面回到前台时刷新用户管理按钮和作用域同步状态。
+     */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updateUserManageButtonVisibility();
+        if (Environment.isExternalStorageManager()) {
+            syncPatchedAppScopes();
+        }
+    }
+
+    /**
+     * 绑定 Shizuku 用户服务，建立与守护进程的通信通道。
+     */
+    private void createBindShizukuService() {
+        Shizuku.UserServiceArgs args = DaemonServiceController.createUserServiceArgs();
+        Shizuku.bindUserService(args, shizukuServiceConnection);
+    }
+
+    /**
+     * 响应状态徽标点击，按当前状态提示授权、重连或查看版本信息。
+     */
+    private void onShizukuStatusBadgeClick() {
+        if (!ShizukuHelper.isEnabled()) {
+            Toast.makeText(this, R.string.shizuku_disabled, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!ShizukuHelper.hasPermission()) {
+            ShizukuHelper.requestPermission(granted -> {
+                if (granted) {
+                    createBindShizukuService();
+                }
+            });
+            return;
+        }
+        showUserServiceVersionDialog();
+    }
+
+    /**
+     * 展示本地与远端用户服务的版本信息，并允许手动重启服务。
+     */
+    private void showUserServiceVersionDialog() {
+        String remoteNonce = null;
+        try {
+            IRemoteService svc = FPAApp.service;
+            if (svc != null && svc.asBinder() != null && svc.asBinder().pingBinder()) {
+                remoteNonce = svc.getBuildNonce();
+            }
+        } catch (Throwable e) {
+            Log.w("MainActivity", "getBuildNonce", e);
+        }
+
+        String remoteDisplay = remoteNonce != null ? remoteNonce : getString(R.string.user_service_remote_nonce_unknown);
+        String hint;
+        if (remoteNonce == null) {
+            hint = getString(R.string.user_service_nonce_unknown);
+        } else if (TextUtils.equals(remoteNonce, BuildConfig.BUILD_NONCE)) {
+            hint = getString(R.string.user_service_nonce_match);
+        } else {
+            hint = getString(R.string.user_service_nonce_mismatch);
+        }
+
+        int declaredVersion = DaemonServiceController.getUserServiceVersionCode();
+        String message = getString(
+                R.string.user_service_version_message,
+                BuildConfig.VERSION_NAME,
+                BuildConfig.VERSION_CODE,
+                BuildConfig.BUILD_NONCE,
+                remoteDisplay,
+                declaredVersion,
+                hint);
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.user_service_version_title)
+                .setMessage(message)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.user_service_restart, (dialog, which) -> restartShizukuUserService())
+                .show();
+    }
+
+    /**
+     * 重新拉起 Shizuku 用户服务，处理版本不一致或连接异常的情况。
+     */
+    private void restartShizukuUserService() {
+        Shizuku.UserServiceArgs args = DaemonServiceController.createUserServiceArgs();
+        try {
+            Shizuku.unbindUserService(args, shizukuServiceConnection, true);
+        } catch (Throwable e) {
+            Log.w("MainActivity", "unbindUserService", e);
+        }
+        FPAApp.service = null;
+        DaemonServiceController.cacheRemoteService(null);
+        updateShizukuStatus(false);
+        updateUserManageButtonVisibility();
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            try {
+                Shizuku.bindUserService(args, shizukuServiceConnection);
+            } catch (Throwable e) {
+                Log.e("MainActivity", "bindUserService after restart", e);
+                Toast.makeText(MainActivity.this, R.string.user_service_restart_failed, Toast.LENGTH_SHORT).show();
+            }
+        }, 400L);
+    }
+
+    /**
+     * 在缺少全部文件访问权限时，引导用户前往系统设置授权。
+     */
+    private void ensureAllFilesAccessPermission() {
+        if (Environment.isExternalStorageManager()) {
+            return;
+        }
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.dialog_hint_title)
+                .setMessage(R.string.main_all_files_access_message)
+                .setPositiveButton(R.string.main_open_settings, (dialog, which) -> openAllFilesAccessSettings())
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    /**
+     * 打开应用对应的“所有文件访问权限”设置页，必要时回退到通用设置页。
+     */
+    private void openAllFilesAccessSettings() {
+        Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+        intent.setData(Uri.parse("package:" + getPackageName()));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+        } catch (Exception e) {
+            Intent fallbackIntent = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+            fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(fallbackIntent);
+        }
+    }
+
+    /**
+     * 根据连接状态刷新 Shizuku 状态徽标的文字和样式。
+     */
+    private void updateShizukuStatus(boolean enabled) {
+        if (tv_shizuku_status == null) {
+            return;
+        }
+
+        int textColor = ContextCompat.getColor(this, enabled
+                ? R.color.shizuku_status_enabled_text
+                : R.color.shizuku_status_disabled_text);
+        int backgroundColor = ContextCompat.getColor(this, enabled
+                ? R.color.shizuku_status_enabled_bg
+                : R.color.shizuku_status_disabled_bg);
+
+        tv_shizuku_status.setText(enabled ? R.string.shizuku_enabled : R.string.shizuku_disabled);
+        tv_shizuku_status.setTextColor(textColor);
+        tv_shizuku_status.setBackgroundTintList(ColorStateList.valueOf(backgroundColor));
+    }
+
+    /**
+     * 根据当前用户、授权状态和服务连接情况决定是否显示用户管理入口。
+     */
+    private void updateUserManageButtonVisibility() {
+        View btnUserManage = binding.btnUserManage;
+        if (btnUserManage == null) {
+            return;
+        }
+        boolean visible = UserUtils.getSelfUserId() == 0
+                && ShizukuHelper.isEnabled()
+                && ShizukuHelper.hasPermission()
+                && DaemonServiceController.getCachedRemoteService() != null;
+        btnUserManage.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
+    /**
+     * 后台扫描已处理应用，并把对应作用域配置同步到本地文件。
+     */
+    private static void syncPatchedAppScopes(){
+        new Thread(()->{
+            var provider = IAppInfoProvider.checkAndGetProvider(FPAApp.appContext);
+            List<IAppInfoProvider.AppInfo> info = provider.queryAllAppInfo();
+            for (IAppInfoProvider.AppInfo appInfo : info) {
+                AppHelper.PatchAppInfo patchAppInfo = AppHelper.checkApkIsPatched(appInfo.apkPath);
+                if (patchAppInfo != null) {
+                    ModuleScopeProvider.syncScopeToFile(appInfo.packageName);
+                }
+            }
+        }).start();
+
+    }
+
+    /**
+     * 重新扫描并渲染已处理应用列表，同时补齐作用域与长按操作入口。
+     */
+    private void reloadPatchedAppList(){
+        ProgressDialog pd = new ProgressDialog(this);
+        pd.setMessage(getString(R.string.main_loading_app_list));
+        pd.setTitle(getString(R.string.dialog_please_wait));
+        pd.setCancelable(false);
+        pd.show();
+
+        app_list.removeAllViews();
+
+        new Thread(()->{
+            var provider = IAppInfoProvider.checkAndGetProvider(this);
+            List<IAppInfoProvider.AppInfo> info = provider.queryAllAppInfo();
+            for (IAppInfoProvider.AppInfo appInfo : info) {
+                AppHelper.PatchAppInfo patchAppInfo = AppHelper.checkApkIsPatched(appInfo.apkPath);
+                if (patchAppInfo != null) {
+                    ModuleScopeProvider.syncScopeToFile(appInfo.packageName);
+                    runOnUiThread(()->{
+                        ApplistItemBinding itemBinding = ApplistItemBinding.inflate(LayoutInflater.from(this), app_list, false);
+                        ViewGroup app_root = (ViewGroup) itemBinding.getRoot();
+
+                        itemBinding.appitemIcon.setImageDrawable(provider.getAppIconByPackageName(appInfo.packageName));
+
+                        itemBinding.appitemName.setText(getString(R.string.main_app_name_format, appInfo.name, getHookCoreDesc(patchAppInfo.core_type), String.valueOf(patchAppInfo.vercode)));
+                        itemBinding.appitemVersion.setText(getString(R.string.main_app_version_format, appInfo.versionName, String.valueOf(appInfo.versionCode)));
+                        itemBinding.appitemPkgname.setText(appInfo.packageName);
+
+                        app_root.setOnClickListener(v -> {
+                            if (patchAppInfo.vercode < 36) {
+                                Toast.makeText(MainActivity.this, R.string.main_scope_requires_core_update, Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            ModuleScopeDialog.show(MainActivity.this, appInfo.packageName);
+                        });
+
+                        app_list.addView(app_root);
+
+                        app_root.setOnLongClickListener(v -> {
+                            new MaterialAlertDialogBuilder(MainActivity.this)
+                                    .setTitle(R.string.main_app_operations_title)
+                                    .setItems(R.array.main_app_operation_actions, (dialog, which) -> {
+                                        if (which == 0){
+                                            if (ShizukuHelper.hasPermission() && FPAApp.service != null){
+                                                Async.runLoading(MainActivity.this, operator -> {
+                                                    operator.setText(getString(R.string.main_dexopt_running));
+                                                    FPAApp.service.doDexOpt(appInfo.packageName);
+                                                    runOnUiThread(()->{
+                                                        Toast.makeText(this, getString(R.string.main_dexopt_complete), Toast.LENGTH_SHORT).show();
+                                                    });
+
+                                                });
+                                            }else {
+                                                Toast.makeText(MainActivity.this, R.string.shizuku_disabled, Toast.LENGTH_SHORT).show();
+                                            }
+                                        }else if (which == 1){
+                                            startActivity(LogViewerActivity.createIntent(MainActivity.this, appInfo.packageName, appInfo.name));
+                                        }else if (which == 2){
+                                            Patcher_PrePatch.doProcess(this, appInfo.apkPath, appInfo.splitPath, true);
+                                        }
+
+                                    }).show();
+
+                            return true;
+
+                        });
+                    });
+                }
+            }
+
+            runOnUiThread(()-> pd.dismiss());
+        }).start();
+    }
+
+    /**
+     * 将补丁配置中的 Hook Core 标识转换为可展示的名称。
+     */
+    private String getHookCoreDesc(int hook_core) {
+        return switch (hook_core) {
+            case PatchConfig.HOOK_CORE_LSPLANT -> "LSPlant";
+            case PatchConfig.HOOK_CORE_PINE -> "Pine";
+            case PatchConfig.HOOK_CORE_LSPLANT_NOINLINE -> "LSPlantNoInline";
+            default -> "未知";
+        };
+    }
+
+    /**
+     * 页面水印视图，用于在主界面平铺显示项目提示文案。
+     */
+    public class WatermarkView extends View {
+        private static final long WATERMARK_SWITCH_INTERVAL_MS = 3000L;
+        private final String[] watermarks = {
+                "免费软件,请勿倒卖，官方频道：https://t.me/QToolCI",
+                "仅供安全测试使用,禁止用于违法违规用途"
+        };
+        private final Handler handler = new Handler(Looper.getMainLooper());
+        private final Runnable switchWatermarkRunnable = new Runnable() {
+            @Override
+            public void run() {
+                watermarkIndex = (watermarkIndex + 1) % watermarks.length;
+                invalidate();
+                handler.postDelayed(this, WATERMARK_SWITCH_INTERVAL_MS);
+            }
+        };
+        private Paint paint;
+        private int watermarkIndex = 0;
+
+        /**
+         * 创建水印视图并初始化默认画笔配置。
+         */
+        public WatermarkView(Context context) {
+            super(context);
+            init();
+        }
+
+        /**
+         * 从布局属性创建水印视图并初始化默认画笔配置。
+         */
+        public WatermarkView(Context context, AttributeSet attrs) {
+            super(context, attrs);
+            init();
+        }
+
+        /**
+         * 初始化水印文本的颜色、字号、透明度和对齐方式。
+         */
+        private void init() {
+            paint = new Paint();
+            paint.setColor(Color.GRAY);
+            paint.setTextSize(30);
+            paint.setAntiAlias(true);
+            paint.setAlpha(100);
+            paint.setTextAlign(Paint.Align.LEFT);
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            handler.removeCallbacks(switchWatermarkRunnable);
+            handler.postDelayed(switchWatermarkRunnable, WATERMARK_SWITCH_INTERVAL_MS);
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            handler.removeCallbacks(switchWatermarkRunnable);
+            super.onDetachedFromWindow();
+        }
+
+        /**
+         * 以倾斜平铺的方式在整个页面背景上绘制水印。
+         */
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int width = getWidth();
+            int height = getHeight();
+
+            // 设置斜角度数
+            float angle = -30; // 负值表示逆时针旋转
+
+            // 计算文本的宽度和高度
+            Rect textBounds = new Rect();
+            String watermark = watermarks[watermarkIndex];
+            paint.getTextBounds(watermark, 0, watermark.length(), textBounds);
+            int textWidth = textBounds.width();
+            int textHeight = textBounds.height();
+
+            // 以适当的间隔绘制水印
+            for (float y = 0; y < height; y += textHeight * 4) {
+                for (float x = 0; x < width; x += (float) (textWidth * 1.1)) {
+                    // 保存当前状态
+                    canvas.save();
+                    // 移动到绘制点
+                    canvas.translate(x, y);
+                    // 旋转画布
+                    canvas.rotate(angle);
+                    // 绘制水印
+                    canvas.drawText(watermark, 0, textHeight, paint);
+                    // 恢复画布状态
+                    canvas.restore();
+                }
+            }
+        }
+    }
+}

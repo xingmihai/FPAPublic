@@ -1,0 +1,55 @@
+plugins {
+    alias(libs.plugins.android.library)
+}
+
+android {
+    namespace 'fpa.core'
+    compileSdk 34
+    ndkVersion '26.2.11394342'
+
+    buildFeatures {
+        aidl true
+        buildConfig true
+    }
+
+    defaultConfig {
+        minSdk 29
+        buildConfigField "boolean", "FPA_DEBUG_SIGNING", rootProject.ext.fpaDebugSigning ? "true" : "false"
+
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        consumerProguardFiles "consumer-rules.pro"
+        externalNativeBuild {
+            cmake {
+                cppFlags ''
+                arguments "-DFPA_EXPECTED_SIGN_CERT_SHA256=${rootProject.ext.fpaSigningCertSha256}"
+            }
+        }
+
+        ndk {
+            //noinspection ChromeOsAbiSupport
+            abiFilters "arm64-v8a"
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    externalNativeBuild {
+        cmake {
+            path file('src/main/cpp/CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
+}
+
+dependencies {
+    compileOnly project(":stub:android_stub")
+    implementation project(":stub:hidden_api_wrapper")
+}
